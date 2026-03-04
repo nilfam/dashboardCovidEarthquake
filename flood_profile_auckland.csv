@@ -1,0 +1,11 @@
+region,building_type,year,offset,multiplier
+Auckland Region,Commercial,2023,0,1.201565042286975
+Auckland Region,Commercial,2023,1,1.2704748414808091
+Auckland Region,Farm,2023,0,0.7133217536045232
+Auckland Region,Farm,2023,1,1.025618824575112
+Auckland Region,Industrial,2023,0,1.3781705872717271
+Auckland Region,Industrial,2023,1,1.1240382195924195
+Auckland Region,Institutional,2023,0,0.9087604431350447
+Auckland Region,Institutional,2023,1,0.9271640811422035
+Auckland Region,Residential,2023,0,0.9045692084829503
+Auckland Region,Residential,2023,1,0.8375109565020961

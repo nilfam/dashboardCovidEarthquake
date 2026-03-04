@@ -77,6 +77,20 @@ METHOD_TO_SUFFIX = {
     "Ensembled (Weighted)": "ensemble",
 }
 
+# Regions with empirical earthquake profiles; others use generic parametric scenario (Option C).
+REGIONS_WITH_EARTHQUAKE_PROFILE = (
+    "Canterbury Region",
+    "Wellington Region",
+    "Rest of South Island",
+)
+
+# Regions with empirical flood profiles; others use generic parametric.
+REGIONS_WITH_FLOOD_PROFILE = (
+    "Auckland Region",
+    "Rest of North Island",
+    "Rest of South Island",
+)
+
 st.set_page_config(page_title="NZ building forecasts – pandemic profile", layout="wide")
 
 st.title("New Zealand building forecasts with empirical pandemic profile")
@@ -185,11 +199,11 @@ with st.sidebar:
     )
 
     st.divider()
-    st.header("Earthquake shock / stress (Canterbury 2011 profile)")
+    st.header("Earthquake shock / stress")
     earthquake_on = st.checkbox(
-        "Apply earthquake profile (Canterbury 2011)",
+        "Apply earthquake profile",
         value=False,
-        help="Use Canterbury 2011–2016 empirical impact and copy it onto a future earthquake year for forecasts.",
+        help="Use per-region empirical impact (Canterbury, Wellington, Rest of South Island) or a generic parametric scenario for regions without data.",
     )
     earthquake_year = st.number_input(
         "Future earthquake year",
@@ -197,10 +211,10 @@ with st.sidebar:
         max_value=2090,
         value=2040,
         step=1,
-        help="Year when the earthquake is assumed to occur; impact pattern from 2011–2016 is applied from this year.",
+        help="Year when the earthquake is assumed to occur; impact pattern is applied from this year.",
     )
     earthquake_profile_mode = st.selectbox(
-        "Earthquake profile application",
+        "Earthquake profile application (empirical regions only)",
         options=[
             "Dip only (cap at 1.0)",
             "ECM-style (smooth return to 1.0)",
@@ -208,10 +222,66 @@ with st.sidebar:
             "Full (empirical)",
         ],
         index=0,
-        help="Dip only: cap at 1.0 (no rebuild boom). ECM-style: dip then smooth ramp to 1.0. Ensembled: allow 30% of overshoot. Full: raw Canterbury multipliers.",
+        help="Dip only: cap at 1.0 (no rebuild boom). ECM-style: dip then smooth ramp to 1.0. Ensembled: allow 30% of overshoot. Full: raw empirical multipliers.",
+    )
+    # Generic parametric scenario for regions without empirical data (Option C).
+    st.caption("Generic scenario (regions without empirical data)")
+    eq_generic_dip_pct = st.slider(
+        "Generic dip (%)",
+        min_value=0,
+        max_value=50,
+        value=15,
+        step=1,
+        help="Initial drop in value (1 - dip/100) at earthquake year. Used when selected region has no empirical profile.",
+    )
+    eq_generic_recovery_years = st.slider(
+        "Generic recovery (years)",
+        min_value=1,
+        max_value=15,
+        value=5,
+        step=1,
+        help="Years to linearly recover to pre-quake level. Used when selected region has no empirical profile.",
     )
     if not Path("earthquake_profile_canterbury.csv").exists():
-        st.caption("Run pipeline_pandemic_profile.py to generate earthquake data.")
+        st.caption("Run pipeline_pandemic_profile.py to generate earthquake profile CSVs.")
+
+    st.divider()
+    st.header("Flood")
+    flood_on = st.checkbox(
+        "Apply flood profile",
+        value=False,
+        help="Use per-region empirical flood impact (Auckland, Rest of North Island, Rest of South Island) or generic parametric for regions without data.",
+    )
+    flood_year = st.number_input(
+        "Future flood year",
+        min_value=2025,
+        max_value=2090,
+        value=2030,
+        step=1,
+        key="flood_year",
+        help="Year when the flood is assumed to occur; impact pattern is applied from this year.",
+    )
+    st.caption("Generic scenario (regions without flood data)")
+    flood_generic_dip_pct = st.slider(
+        "Flood generic dip (%)",
+        min_value=0,
+        max_value=50,
+        value=10,
+        step=1,
+        key="flood_generic_dip",
+        help="Initial drop (1 - dip/100) at flood year. Used when selected region has no empirical flood profile.",
+    )
+    flood_generic_recovery_years = st.slider(
+        "Flood generic recovery (years)",
+        min_value=1,
+        max_value=15,
+        value=4,
+        step=1,
+        key="flood_generic_recovery",
+        help="Years to recover to pre-flood level. Used when selected region has no empirical flood profile.",
+    )
+    if not Path("flood_profile_auckland.csv").exists() and not Path("flood_profile_rest_north_island.csv").exists():
+        st.caption("Run pipeline_pandemic_profile.py to generate flood profile CSVs.")
 
     st.divider()
     st.header("Forecasting method")
@@ -265,6 +335,42 @@ def load_earthquake_profile_optional(path: str = "earthquake_profile_canterbury.
     if not p.exists():
         return None
     return pd.read_csv(p)
+
+
+def load_all_earthquake_profiles() -> pd.DataFrame:
+    """Load and merge Canterbury, Wellington, Rest of South Island profiles (each optional)."""
+    parts = []
+    for path in (
+        "earthquake_profile_canterbury.csv",
+        "earthquake_profile_wellington.csv",
+        "earthquake_profile_rest_south_island.csv",
+    ):
+        df = load_earthquake_profile_optional(path)
+        if df is not None and not df.empty and "region" in df.columns:
+            parts.append(df)
+    if not parts:
+        return pd.DataFrame()
+    return pd.concat(parts, ignore_index=True)
+
+
+def load_all_flood_profiles() -> pd.DataFrame:
+    """Load and merge Auckland, Rest of North Island, Rest of South Island flood profiles (each optional)."""
+    parts = []
+    for path in (
+        "flood_profile_auckland.csv",
+        "flood_profile_rest_north_island.csv",
+        "flood_profile_rest_south_island.csv",
+    ):
+        p = Path(path)
+        if not p.exists():
+            continue
+        df = pd.read_csv(p)
+        if df.empty or "region" not in df.columns:
+            continue
+        parts.append(df)
+    if not parts:
+        return pd.DataFrame()
+    return pd.concat(parts, ignore_index=True)
 
 
 def load_earthquake_hist_optional(path: str = "earthquake_historical_index_canterbury.csv") -> pd.DataFrame | None:
@@ -359,15 +465,21 @@ cg = normalise_headers(count_growth)
 covid_profile = normalise_headers(covid_profile_raw)
 hist_index = normalise_headers(hist_index_raw)
 
-earthquake_profile_raw = load_earthquake_profile_optional()
-earthquake_hist_raw = load_earthquake_hist_optional()
-earthquake_available = earthquake_profile_raw is not None and not earthquake_profile_raw.empty
+earthquake_profile_all_raw = load_all_earthquake_profiles()
+earthquake_available = earthquake_profile_all_raw is not None and not earthquake_profile_all_raw.empty
 if earthquake_available:
-    earthquake_profile = normalise_headers(earthquake_profile_raw)
-    earthquake_hist = normalise_headers(earthquake_hist_raw) if earthquake_hist_raw is not None else None
+    earthquake_profile_all = normalise_headers(earthquake_profile_all_raw)
 else:
-    earthquake_profile = None
-    earthquake_hist = None
+    earthquake_profile_all = pd.DataFrame()
+earthquake_hist_raw = load_earthquake_hist_optional()
+earthquake_hist = normalise_headers(earthquake_hist_raw) if earthquake_hist_raw is not None else None
+
+flood_profile_all_raw = load_all_flood_profiles()
+flood_available = flood_profile_all_raw is not None and not flood_profile_all_raw.empty
+if flood_available:
+    flood_profile_all = normalise_headers(flood_profile_all_raw)
+else:
+    flood_profile_all = pd.DataFrame()
 
 required_g_cols = {"gdp_chg", "pop_chg", "govt"}
 missing_vg = required_g_cols - set(vg.columns)
@@ -642,21 +754,82 @@ else:
     p_pandemic = None
     cumul_pandemic = 1.0
 
-# Earthquake (Canterbury 2011) profile: per-building-type cumulative multiplier.
-# Profile length = all post-quake years in the data; years after last profile year get p=1.0 (back to pre-quake).
+# Earthquake: per-region empirical profile or generic parametric (regions without data).
 cumul_earthquake_per_bt = pd.Series(dtype=float)
 p_earthquake_by_bt = {}
-if earthquake_on and earthquake_available and earthquake_profile is not None:
+earthquake_source_label = ""
+if earthquake_on:
     eq_year = int(earthquake_year)
-    building_types_in_profile = earthquake_profile["building_type"].astype(str).str.strip().unique()
-    for bt in building_types_in_profile:
-        shape = get_empirical_earthquake_shape(earthquake_profile, bt)
-        shape = apply_earthquake_profile_mode(shape, earthquake_profile_mode)
-        p_bt = build_empirical_p_series(years_range, eq_year, shape)
-        p_earthquake_by_bt[bt] = p_bt
-        cumul_earthquake_per_bt[bt] = cumulative_shock_multiplier(p_bt, 2025, int(year))
-else:
-    cumul_earthquake_per_bt = pd.Series(dtype=float)
+    # Filter to selected region if we have a combined profile with region column.
+    profile_for_region = pd.DataFrame()
+    if not earthquake_profile_all.empty and "region" in earthquake_profile_all.columns:
+        profile_for_region = earthquake_profile_all[
+            earthquake_profile_all["region"].astype(str).str.strip().str.lower() == region.strip().lower()
+        ].copy()
+    use_empirical = (
+        region in REGIONS_WITH_EARTHQUAKE_PROFILE and not profile_for_region.empty
+    )
+    if use_empirical:
+        # Per-region empirical profile (Canterbury, Wellington, Rest of South Island).
+        event_labels = {
+            "Canterbury Region": "Canterbury 2011",
+            "Wellington Region": "Wellington 2013",
+            "Rest of South Island": "Rest of South Island 2016",
+        }
+        earthquake_source_label = event_labels.get(region, region)
+        building_types_in_profile = profile_for_region["building_type"].astype(str).str.strip().unique()
+        for bt in building_types_in_profile:
+            shape = get_empirical_earthquake_shape(profile_for_region, bt)
+            shape = apply_earthquake_profile_mode(shape, earthquake_profile_mode)
+            p_bt = build_empirical_p_series(years_range, eq_year, shape)
+            p_earthquake_by_bt[bt] = p_bt
+            cumul_earthquake_per_bt[bt] = cumulative_shock_multiplier(p_bt, 2025, int(year))
+    else:
+        # Generic parametric scenario (Option C) for regions without empirical data.
+        earthquake_source_label = "generic parametric (no empirical data for this region)"
+        p_generic = build_shock_multiplier(
+            years_range, eq_year, float(eq_generic_dip_pct), int(eq_generic_recovery_years), 0.0, 0.0
+        )
+        cumul_generic = cumulative_shock_multiplier(p_generic, 2025, int(year))
+        building_types_for_region = region_base_val["building type"].astype(str).str.strip().unique().tolist()
+        for bt in building_types_for_region:
+            if bt:
+                p_earthquake_by_bt[bt] = p_generic
+                cumul_earthquake_per_bt[bt] = cumul_generic
+
+# Flood: per-region empirical profile or generic parametric (regions without data).
+cumul_flood_per_bt = pd.Series(dtype=float)
+p_flood_by_bt = {}
+flood_source_label = ""
+if flood_on:
+    f_year = int(flood_year)
+    profile_flood_region = pd.DataFrame()
+    if not flood_profile_all.empty and "region" in flood_profile_all.columns:
+        profile_flood_region = flood_profile_all[
+            flood_profile_all["region"].astype(str).str.strip().str.lower() == region.strip().lower()
+        ].copy()
+    use_flood_empirical = (
+        region in REGIONS_WITH_FLOOD_PROFILE and not profile_flood_region.empty
+    )
+    if use_flood_empirical:
+        flood_source_label = f"{region} (empirical)"
+        building_types_flood = profile_flood_region["building_type"].astype(str).str.strip().unique()
+        for bt in building_types_flood:
+            shape = get_empirical_earthquake_shape(profile_flood_region, bt)
+            p_bt = build_empirical_p_series(years_range, f_year, shape)
+            p_flood_by_bt[bt] = p_bt
+            cumul_flood_per_bt[bt] = cumulative_shock_multiplier(p_bt, 2025, int(year))
+    else:
+        flood_source_label = "generic parametric (no empirical data for this region)"
+        p_generic_f = build_shock_multiplier(
+            years_range, f_year, float(flood_generic_dip_pct), int(flood_generic_recovery_years), 0.0, 0.0
+        )
+        cumul_generic_f = cumulative_shock_multiplier(p_generic_f, 2025, int(year))
+        building_types_f = region_base_val["building type"].astype(str).str.strip().unique().tolist()
+        for bt in building_types_f:
+            if bt:
+                p_flood_by_bt[bt] = p_generic_f
+                cumul_flood_per_bt[bt] = cumul_generic_f
 
 # Phase lengths for two-scenario compounding when generic shock is on
 recovery_end = shock_start_year + recovery_years + (
@@ -731,6 +904,12 @@ if earthquake_on and not cumul_earthquake_per_bt.empty:
     val_enriched["forecast_value"] = (
         val_enriched["forecast_value"]
         * bt_map.map(cumul_earthquake_per_bt).fillna(1.0).values
+    )
+if flood_on and not cumul_flood_per_bt.empty:
+    bt_map_f = val_enriched["building type"].astype(str).str.strip()
+    val_enriched["forecast_value"] = (
+        val_enriched["forecast_value"]
+        * bt_map_f.map(cumul_flood_per_bt).fillna(1.0).values
     )
 
 agg_value = (
@@ -831,6 +1010,12 @@ if not base_count.empty:
             cnt_enriched["forecast_count"]
             * bt_map_cnt.map(cumul_earthquake_per_bt).fillna(1.0).values
         )
+    if flood_on and not cumul_flood_per_bt.empty:
+        bt_map_cnt_f = cnt_enriched["building type"].astype(str).str.strip()
+        cnt_enriched["forecast_count"] = (
+            cnt_enriched["forecast_count"]
+            * bt_map_cnt_f.map(cumul_flood_per_bt).fillna(1.0).values
+        )
 
     agg_count = (
         cnt_enriched.groupby("building type", dropna=False, as_index=False)["forecast_count"]
@@ -916,7 +1101,7 @@ if pandemic_on and p_pandemic is not None:
     )
 
 if earthquake_on and p_earthquake_by_bt:
-    st.subheader("Earthquake profile p(t) by building type (Canterbury 2011 → chosen year)")
+    st.subheader(f"Earthquake profile p(t) by building type ({earthquake_source_label} → chosen year)")
     eq_chart_dfs = []
     for bt, p_bt in p_earthquake_by_bt.items():
         eq_chart_dfs.append(
@@ -941,15 +1126,50 @@ if earthquake_on and p_earthquake_by_bt:
     )
     st.altair_chart(alt.layer(rule_eq, line_eq).configure_legend(orient="bottom"), use_container_width=True)
     st.caption(
-        f"Canterbury 2011–2016 empirical impact applied from year {earthquake_year}. "
-        f"Mode: {earthquake_profile_mode}. "
-        "Forecasts are multiplied by this profile per building type."
+        f"Profile: {earthquake_source_label}. Applied from year {earthquake_year}. "
+        + (f"Mode: {earthquake_profile_mode}. " if "parametric" not in earthquake_source_label else f"Dip {eq_generic_dip_pct}%, recovery {eq_generic_recovery_years} years. ")
+        + "Forecasts are multiplied by this profile per building type."
+    )
+
+if flood_on and p_flood_by_bt:
+    st.subheader(f"Flood profile p(t) by building type ({flood_source_label} → chosen year)")
+    fl_chart_dfs = []
+    for bt, p_bt in p_flood_by_bt.items():
+        fl_chart_dfs.append(
+            pd.DataFrame({"year": p_bt.index, "p": p_bt.values, "building_type": bt})
+        )
+    fl_chart_df = pd.concat(fl_chart_dfs, ignore_index=True)
+    rule_fl = (
+        alt.Chart(pd.DataFrame({"y": [1.0]}))
+        .mark_rule(strokeDash=[4, 2], color="gray")
+        .encode(y="y:Q")
+    )
+    line_fl = (
+        alt.Chart(fl_chart_df)
+        .mark_line(point=True)
+        .encode(
+            x=alt.X("year:Q", title="Year"),
+            y=alt.Y("p:Q", title="p(t)"),
+            color=alt.Color("building_type:N", title="Building type"),
+            tooltip=["year", "building_type", "p"],
+        )
+        .properties(height=320)
+    )
+    st.altair_chart(alt.layer(rule_fl, line_fl).configure_legend(orient="bottom"), use_container_width=True)
+    st.caption(
+        f"Profile: {flood_source_label}. Applied from year {flood_year}. "
+        + (f"Dip {flood_generic_dip_pct}%, recovery {flood_generic_recovery_years} years. " if "parametric" in flood_source_label else "")
+        + "Forecasts are multiplied by this profile per building type."
     )
 
 # =============================
-# Canterbury 2011 – empirical impact (table + chart)
+# Canterbury 2011 – empirical impact (table + chart); only when Canterbury selected
 # =============================
-if earthquake_available and earthquake_hist is not None and not earthquake_hist.empty:
+if (
+    region == "Canterbury Region"
+    and earthquake_hist is not None
+    and not earthquake_hist.empty
+):
     st.subheader("Canterbury 2011 earthquake – empirical impact by building type")
     st.caption("Historical index: Value / 2007–2010 mean. Sliders above remain the generic stress tool.")
     eq_hist = earthquake_hist.copy()

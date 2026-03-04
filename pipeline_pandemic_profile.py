@@ -20,6 +20,9 @@ Outputs
   Dashboard treats years after the last profile year as back to pre-quake (p=1).
 - earthquake_historical_index_canterbury.csv: Canterbury index (value / baseline mean)
   for the "Canterbury 2011" empirical view; year range from data by default.
+- flood_profile_<region>.csv: empirical flood multipliers per region (Auckland, Rest of North Island,
+  Rest of South Island). Rest of North Island combines 2017 and 2023 events (averaged).
+  Regions without flood data use generic parametric in the dashboard.
 """
 
 
@@ -217,32 +220,46 @@ def build_historical_index(
 
 
 CANTERBURY_LABEL = "Canterbury Region"
+WELLINGTON_LABEL = "Wellington Region"
+REST_SOUTH_ISLAND_LABEL = "Rest of South Island"
+REST_NORTH_ISLAND_LABEL = "Rest of North Island"
+AUCKLAND_LABEL = "Auckland Region"
+
+# Regions that have empirical earthquake profiles (dashboard uses these; others use generic parametric).
+REGIONS_WITH_EARTHQUAKE_PROFILE = (CANTERBURY_LABEL, WELLINGTON_LABEL, REST_SOUTH_ISLAND_LABEL)
+
+# Flood events (year, region). Rest of North Island has 2017 and 2023 -> one combined profile.
+FLOOD_EVENTS = [
+    (2023, AUCKLAND_LABEL),
+    (2023, REST_NORTH_ISLAND_LABEL),
+    (2017, REST_NORTH_ISLAND_LABEL),
+    (2021, REST_SOUTH_ISLAND_LABEL),
+]
+REGIONS_WITH_FLOOD_PROFILE = (AUCKLAND_LABEL, REST_NORTH_ISLAND_LABEL, REST_SOUTH_ISLAND_LABEL)
 
 
-def build_earthquake_profile_canterbury(
+def build_earthquake_profile_region(
     df: pd.DataFrame,
-    baseline_start: int = 2007,
-    baseline_end: int = 2010,
-    first_quake_year: int = 2011,
+    region_label: str,
+    baseline_start: int,
+    baseline_end: int,
+    first_quake_year: int,
 ) -> pd.DataFrame:
-    """Build empirical earthquake multipliers for Canterbury only.
+    """Build empirical earthquake multipliers for one region.
 
-    Post-quake years are derived from the data: all years >= first_quake_year
-    that appear in the Canterbury data (no arbitrary cutoff). For each
-    (Canterbury, Building Type) and each such year:
+    Post-quake years: all years >= first_quake_year in the data. For each
+    (region, Building Type) and each such year:
         multiplier = Value_year / mean(Value_baseline_start..baseline_end)
 
-    When copied onto a future earthquake year Y*, we map Y* → first_quake_year,
-    Y*+1 → next year, etc. Years after the last observed year are treated as
-    back to pre-quake (multiplier 1.0) in the dashboard.
+    Returns DataFrame with columns: region, building_type, year, offset, multiplier.
     """
     df_val = df[df["Data Type"].str.strip().eq("Value")].copy()
-    df_cant = df_val[df_val["Region"].astype(str).str.strip().eq(CANTERBURY_LABEL)]
-    if df_cant.empty:
+    df_reg = df_val[df_val["Region"].astype(str).str.strip().eq(region_label)]
+    if df_reg.empty:
         return pd.DataFrame()
 
     grouped = (
-        df_cant.groupby(["Year", "Region", "Building Type"], as_index=False)["Value"]
+        df_reg.groupby(["Year", "Region", "Building Type"], as_index=False)["Value"]
         .sum()
     )
     available_years = sorted(grouped["Year"].dropna().astype(int).unique())
@@ -268,7 +285,7 @@ def build_earthquake_profile_canterbury(
                 np.isfinite(this_val) and this_val > 0
             ) else 1.0
             records.append({
-                "region": CANTERBURY_LABEL,
+                "region": region_label,
                 "building_type": bt,
                 "year": int(y),
                 "offset": int(offset),
@@ -276,6 +293,18 @@ def build_earthquake_profile_canterbury(
             })
 
     return pd.DataFrame.from_records(records)
+
+
+def build_earthquake_profile_canterbury(
+    df: pd.DataFrame,
+    baseline_start: int = 2007,
+    baseline_end: int = 2010,
+    first_quake_year: int = 2011,
+) -> pd.DataFrame:
+    """Build empirical earthquake multipliers for Canterbury only (convenience wrapper)."""
+    return build_earthquake_profile_region(
+        df, CANTERBURY_LABEL, baseline_start, baseline_end, first_quake_year
+    )
 
 
 def build_earthquake_historical_index_canterbury(
@@ -329,8 +358,110 @@ def build_earthquake_historical_index_canterbury(
     return pd.DataFrame.from_records(records)
 
 
+# -------------------------
+# Flood profiles (empirical from Regional data; combined when multiple events)
+# -------------------------
+
+
+def build_flood_profile_single_event(
+    df: pd.DataFrame,
+    region_label: str,
+    flood_year: int,
+    baseline_years_before: int = 3,
+) -> pd.DataFrame:
+    """Build empirical flood multipliers for one (region, flood year).
+
+    Baseline = (flood_year - baseline_years_before) to (flood_year - 1).
+    multiplier(offset k) = Value(flood_year + k) / baseline_mean.
+    Same schema as earthquake: region, building_type, year, offset, multiplier.
+    """
+    baseline_end = flood_year - 1
+    baseline_start = flood_year - baseline_years_before
+    return build_earthquake_profile_region(
+        df, region_label, baseline_start, baseline_end, flood_year
+    )
+
+
+def combine_flood_profiles(profiles: list[pd.DataFrame], reference_year: int) -> pd.DataFrame:
+    """Average multipliers at each (region, building_type, offset) across event profiles.
+
+    profiles: list of DataFrames from build_flood_profile_single_event (same region).
+    reference_year: year column to write (e.g. most recent event year).
+    """
+    if not profiles:
+        return pd.DataFrame()
+    combined = profiles[0].copy()
+    if len(profiles) == 1:
+        combined["year"] = reference_year
+        return combined
+    # Build (building_type, offset) -> list of multipliers
+    from collections import defaultdict
+    bt_offset_vals: dict[tuple[str, int], list[float]] = defaultdict(list)
+    for pf in profiles:
+        for _, row in pf.iterrows():
+            bt = str(row["building_type"]).strip()
+            off = int(row["offset"])
+            m = float(row["multiplier"])
+            bt_offset_vals[(bt, off)].append(m)
+    region_label = combined["region"].iloc[0]
+    records = []
+    for (bt, offset), vals in sorted(bt_offset_vals.items(), key=lambda x: (x[0][0], x[0][1])):
+        mult = float(np.nanmean(vals)) if vals else 1.0
+        if not np.isfinite(mult):
+            mult = 1.0
+        records.append({
+            "region": region_label,
+            "building_type": bt,
+            "year": reference_year,
+            "offset": offset,
+            "multiplier": mult,
+        })
+    out = pd.DataFrame.from_records(records)
+    return out
+
+
+def build_all_flood_profiles(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Build one flood profile per region. Rest of North Island = combined 2017 + 2023 (averaged)."""
+    result: dict[str, pd.DataFrame] = {}
+    # Group events by region
+    by_region: dict[str, list[int]] = {}
+    for year, region in FLOOD_EVENTS:
+        by_region.setdefault(region, []).append(year)
+    for region_label in REGIONS_WITH_FLOOD_PROFILE:
+        years = by_region.get(region_label, [])
+        if not years:
+            continue
+        profiles = []
+        for flood_year in sorted(years):
+            pf = build_flood_profile_single_event(df, region_label, flood_year)
+            if not pf.empty:
+                profiles.append(pf)
+        if not profiles:
+            continue
+        reference_year = max(years)  # dashboard applies from this reference
+        if len(profiles) == 1:
+            single = profiles[0].copy()
+            single["year"] = reference_year
+            result[region_label] = single
+        else:
+            result[region_label] = combine_flood_profiles(profiles, reference_year)
+    return result
+
+
 def main() -> None:
-    df = load_and_aggregate()
+    try:
+        df = load_and_aggregate()
+    except (FileNotFoundError, OSError, Exception):
+        try:
+            from extract_earthquake_impact import load_and_aggregate_from_csv
+            _df = load_and_aggregate_from_csv()
+            if _df.empty or "Value" not in _df.columns:
+                raise ValueError("CSV aggregate empty or missing Value")
+            df = _df[["Year", "Region", "Building Type", "Value"]].copy()
+            df["Data Type"] = "Value"
+        except Exception as e:
+            print("Could not load from Excel or CSV:", e)
+            raise
     covid_profile = build_covid_profile(df)
     if covid_profile.empty:
         print("No COVID profile could be created – check input Excel files.")
@@ -355,6 +486,20 @@ def main() -> None:
         eq_profile.to_csv(eq_path, index=False)
         print(f"Saved earthquake profile (Canterbury) to {eq_path}")
 
+    eq_wellington = build_earthquake_profile_region(
+        df, WELLINGTON_LABEL, baseline_start=2009, baseline_end=2012, first_quake_year=2013
+    )
+    if not eq_wellington.empty:
+        eq_wellington.to_csv("earthquake_profile_wellington.csv", index=False)
+        print("Saved earthquake profile (Wellington) to earthquake_profile_wellington.csv")
+
+    eq_rest_si = build_earthquake_profile_region(
+        df, REST_SOUTH_ISLAND_LABEL, baseline_start=2012, baseline_end=2015, first_quake_year=2016
+    )
+    if not eq_rest_si.empty:
+        eq_rest_si.to_csv("earthquake_profile_rest_south_island.csv", index=False)
+        print("Saved earthquake profile (Rest of South Island) to earthquake_profile_rest_south_island.csv")
+
     eq_hist = build_earthquake_historical_index_canterbury(df)
     if eq_hist.empty:
         print("No earthquake historical index could be created – check Canterbury data.")
@@ -362,6 +507,21 @@ def main() -> None:
         eq_hist_path = "earthquake_historical_index_canterbury.csv"
         eq_hist.to_csv(eq_hist_path, index=False)
         print(f"Saved earthquake historical index (Canterbury) to {eq_hist_path}")
+
+    # Flood profiles (Auckland, Rest of North Island [2017+2023 combined], Rest of South Island)
+    flood_slug = {
+        AUCKLAND_LABEL: "auckland",
+        REST_NORTH_ISLAND_LABEL: "rest_north_island",
+        REST_SOUTH_ISLAND_LABEL: "rest_south_island",
+    }
+    flood_profiles = build_all_flood_profiles(df)
+    for region_label, fp_df in flood_profiles.items():
+        if fp_df.empty:
+            continue
+        slug = flood_slug.get(region_label, region_label.lower().replace(" ", "_").replace("-", "_"))
+        path = f"flood_profile_{slug}.csv"
+        fp_df.to_csv(path, index=False)
+        print(f"Saved flood profile ({region_label}) to {path}")
 
 
 if __name__ == "__main__":
